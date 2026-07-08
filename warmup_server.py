@@ -14,13 +14,28 @@ INTERNAL_PORT = 8001
 EXTERNAL_HOST = "0.0.0.0"
 EXTERNAL_PORT = 8000
 
+
+def int_env(name, default):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+
+    try:
+        return int(raw)
+    except ValueError:
+        print(f"[config] invalid {name}={raw!r}; using {default}", flush=True)
+        return default
+
+
 MODEL_PATH = os.environ.get("MODEL_PATH", "/model")
 SERVED_MODEL_NAME = os.environ.get("SERVED_MODEL_NAME", "Qwen3.5-2B")
 
-WARMUP_PAYLOAD_PATH = "/app/warmup_payload.json"
+WARMUP_PAYLOAD_PATH = os.environ.get("WARMUP_PAYLOAD_PATH", "/app/warmup_payload.json")
 
-WAIT_READY_TIMEOUT = 420
-WARMUP_TIMEOUT = 180
+WAIT_READY_TIMEOUT = int_env("WAIT_READY_TIMEOUT", 420)
+WARMUP_TIMEOUT = int_env("WARMUP_TIMEOUT", 45)
+EXPOSE_DEADLINE = int_env("EXPOSE_DEADLINE", 520)
+MIN_WARMUP_BUDGET = int_env("MIN_WARMUP_BUDGET", 10)
 
 
 def http_get(url, timeout=5):
@@ -40,41 +55,94 @@ def http_post_json(url, payload, timeout=180):
         return resp.read().decode("utf-8", errors="ignore")
 
 
-def wait_ready():
-    url = f"http://{INTERNAL_HOST}:{INTERNAL_PORT}/v1/models"
-    start = time.time()
+def validate_models_response(body):
+    data = json.loads(body)
+    models = data.get("data", [])
 
-    while time.time() - start < WAIT_READY_TIMEOUT:
+    if not isinstance(models, list) or len(models) == 0:
+        raise RuntimeError("/v1/models returned empty model list")
+
+    model_ids = [m.get("id") for m in models if isinstance(m, dict)]
+
+    if SERVED_MODEL_NAME not in model_ids:
+        raise RuntimeError(
+            f"served model {SERVED_MODEL_NAME!r} not found in /v1/models; got {model_ids}"
+        )
+
+
+def wait_ready(proc):
+    health_url = f"http://{INTERNAL_HOST}:{INTERNAL_PORT}/health"
+    models_url = f"http://{INTERNAL_HOST}:{INTERNAL_PORT}/v1/models"
+
+    start = time.monotonic()
+    next_log_at = 0.0
+    last_error = None
+
+    while True:
+        elapsed = time.monotonic() - start
+
+        if proc.poll() is not None:
+            print(
+                f"[ready] vLLM process exited before ready, returncode={proc.returncode}",
+                flush=True,
+            )
+            return False
+
+        if elapsed >= WAIT_READY_TIMEOUT:
+            print(
+                f"[ready] timeout after {elapsed:.2f}s; last_error={last_error}",
+                flush=True,
+            )
+            return False
+
         try:
-            body = http_get(url, timeout=3)
-            print("[warmup] vLLM ready:", body[:300], flush=True)
+            http_get(health_url, timeout=3)
+
+            body = http_get(models_url, timeout=3)
+            validate_models_response(body)
+
+            elapsed = time.monotonic() - start
+            print(f"[ready] vLLM ready after {elapsed:.2f}s", flush=True)
+            print("[ready] /v1/models:", body[:300], flush=True)
             return True
+
         except Exception as e:
-            print("[warmup] waiting:", repr(e), flush=True)
-            time.sleep(2)
+            last_error = repr(e)
+            if elapsed >= next_log_at:
+                print(
+                    f"[ready] waiting for vLLM... elapsed={elapsed:.2f}s last_error={last_error}",
+                    flush=True,
+                )
+                next_log_at = elapsed + 10.0
 
-    print("[warmup] vLLM not ready before timeout", flush=True)
-    return False
+            time.sleep(1)
 
 
-def run_warmup():
-    with open(WARMUP_PAYLOAD_PATH, "r", encoding="utf-8") as f:
-        payload = json.load(f)
-
-    payload["model"] = SERVED_MODEL_NAME
-
-    url = f"http://{INTERNAL_HOST}:{INTERNAL_PORT}/v1/chat/completions"
-
-    print("[warmup] sending prefix warmup...", flush=True)
-    start = time.time()
+def run_warmup(timeout):
+    print(f"[warmup] sending prefix warmup with timeout={timeout}s...", flush=True)
+    start = time.monotonic()
 
     try:
-        body = http_post_json(url, payload, timeout=WARMUP_TIMEOUT)
-        print("[warmup] OK:", body[:500], flush=True)
-    except Exception as e:
-        print("[warmup] failed, exposing anyway:", repr(e), flush=True)
+        with open(WARMUP_PAYLOAD_PATH, "r", encoding="utf-8") as f:
+            payload = json.load(f)
 
-    print(f"[warmup] elapsed: {time.time() - start:.2f}s", flush=True)
+        if not isinstance(payload, dict):
+            raise RuntimeError("warmup payload must be a JSON object")
+
+        payload["model"] = SERVED_MODEL_NAME
+
+        url = f"http://{INTERNAL_HOST}:{INTERNAL_PORT}/v1/chat/completions"
+        body = http_post_json(url, payload, timeout=timeout)
+        elapsed = time.monotonic() - start
+        print(f"[warmup] OK after {elapsed:.2f}s:", body[:500], flush=True)
+        return True
+    except Exception as e:
+        elapsed = time.monotonic() - start
+        print(
+            f"[warmup] failed after {elapsed:.2f}s, exposing anyway: {repr(e)}",
+            flush=True,
+        )
+        return False
 
 
 async def pipe(reader, writer):
@@ -144,7 +212,6 @@ def build_vllm_cmd():
         "--port",
         str(INTERNAL_PORT),
 
-        # best checkpoint hiện tại
         "--max-model-len",
         "32768",
 
@@ -159,6 +226,7 @@ def build_vllm_cmd():
 
 
 def main():
+    started_at = time.monotonic()
     cmd = build_vllm_cmd()
     print("[main] starting vLLM:", " ".join(cmd), flush=True)
 
@@ -179,12 +247,29 @@ def main():
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
 
-    if wait_ready():
-        run_warmup()
-    else:
-        print("[main] opening proxy without warmup due to timeout", flush=True)
+    if not wait_ready(proc):
+        print("[main] vLLM was not ready; exiting instead of exposing a broken server", flush=True)
+        shutdown(signal.SIGTERM, None)
 
-    print("[main] exposing 8000 after warmup step", flush=True)
+    elapsed = time.monotonic() - started_at
+    remaining = EXPOSE_DEADLINE - elapsed
+
+    if remaining < MIN_WARMUP_BUDGET:
+        print(
+            f"[warmup] skipped; only {remaining:.2f}s left before expose deadline",
+            flush=True,
+        )
+    else:
+        warmup_timeout = min(WARMUP_TIMEOUT, max(1, int(remaining - 2)))
+        print(
+            f"[warmup] budget={warmup_timeout}s before expose deadline "
+            f"(elapsed={elapsed:.2f}s, deadline={EXPOSE_DEADLINE}s)",
+            flush=True,
+        )
+        run_warmup(warmup_timeout)
+
+    elapsed = time.monotonic() - started_at
+    print(f"[main] exposing 8000 after readiness + warmup step, elapsed={elapsed:.2f}s", flush=True)
     asyncio.run(start_proxy())
 
 
